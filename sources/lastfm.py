@@ -12,6 +12,7 @@ scaling to handle the power-law distribution of streaming counts.
 
 import logging
 import math
+import time
 from typing import Optional
 
 import requests
@@ -23,13 +24,60 @@ logger = logging.getLogger(__name__)
 BASE_URL = 'http://ws.audioscrobbler.com/2.0/'
 LASTFM_TTL = 7 * 24 * 3600   # 7 days — play counts shift slowly
 MAX_TRACKS = 50
-MAX_SIMILAR = 50
+MAX_SIMILAR = 250            # the most Last.fm returns; your artists' neighbourhood needs the depth
+REQUEST_DELAY = 0.25         # the API intro warns of suspension for "several calls per second"
+ARTIST_NOT_FOUND = 6         # Last.fm error code, returned with HTTP 200
 
 
 class LastFmClient:
+    """
+    Every lookup caches a definitive answer — including "no such artist" — for
+    LASTFM_TTL, and caches nothing when the request fails, so the next run
+    retries rather than living with a blank for a week.
+    """
+
     def __init__(self, api_key: str, cache: Cache):
         self.api_key = api_key
         self.cache = cache
+        self._last_request = 0.0
+
+    def _request(self, method: str, artist_name: str, **params) -> Optional[dict]:
+        """
+        Return the parsed response, {} for an artist Last.fm doesn't know, or
+        None when the request failed.
+        """
+        wait = self._last_request + REQUEST_DELAY - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        self._last_request = time.monotonic()
+        try:
+            resp = requests.get(
+                BASE_URL,
+                params={'method': method, 'artist': artist_name, 'api_key': self.api_key,
+                        'format': 'json', **params},
+                timeout=10,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except (requests.RequestException, ValueError) as e:
+            logger.warning(f'Last.fm {method} error for "{artist_name}": {e}')
+            return None
+        if 'error' in data:
+            if data['error'] == ARTIST_NOT_FOUND:
+                return {}
+            logger.warning(f'Last.fm {method} error for "{artist_name}": {data.get("message")}')
+            return None
+        return data
+
+    def _cached(self, prefix: str, artist_name: str, fetch):
+        cache_key = f'{prefix}:{artist_name.lower().strip()}'
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached
+        result = fetch(artist_name)
+        if result is not None:
+            self.cache.set(cache_key, result, LASTFM_TTL)
+        return result
 
     def get_popularity_scores(self, artist_name: str) -> dict[str, float]:
         """
@@ -37,70 +85,54 @@ class LastFmClient:
 
         popularity_score = log(playcount) / log(max_playcount), so the
         most-played track scores 1.0 and others scale relative to it.
-        Results are cached for LASTFM_TTL seconds.
         """
-        cache_key = f'lastfm:{artist_name.lower().strip()}'
-        cached = self.cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-        scores = self._fetch_popularity_scores(artist_name)
-        self.cache.set(cache_key, scores, LASTFM_TTL)
-        return scores
+        return self._cached('lastfm', artist_name, self._fetch_popularity_scores) or {}
 
     def get_artist_listeners(self, artist_name: str) -> Optional[int]:
         """
-        Return the total listener count for an artist from Last.fm, or None on failure.
-        Used as a global popularity signal for discovery scoring; cached for LASTFM_TTL.
+        Return the artist's Last.fm listener count — 0 when Last.fm has no such
+        artist — or None when the lookup failed.
         """
-        cache_key = f'lastfm_listeners:{artist_name.lower().strip()}'
-        cached = self.cache.get(cache_key)
-        if cached is not None:
-            return cached if cached != -1 else None
-
-        count = self._fetch_artist_listeners(artist_name)
-        # Cache -1 as a sentinel for "no data" so we don't re-hit the API
-        self.cache.set(cache_key, count if count is not None else -1, LASTFM_TTL)
-        return count
+        count = self._cached('lastfm_listeners', artist_name, self._fetch_artist_listeners)
+        # -1 was once cached for both "no such artist" and failures; nearly all
+        # were the former, and they expire within LASTFM_TTL.
+        return 0 if count == -1 else count
 
     def get_similar_artists(self, artist_name: str) -> dict[str, float]:
         """
-        Return {similar_artist_name: similarity_weight} for an artist.
-
-        Weights are Last.fm's 0–1 similarity scores.  Returns {} when Last.fm
-        has no data or on network error.  Results cached for LASTFM_TTL.
+        Return {similar_artist_name_lower: match} with Last.fm's 0–1 match
+        weights, strongest first; {} when there is no data.
         """
-        cache_key = f'lastfm_similar:{artist_name.lower().strip()}'
-        cached = self.cache.get(cache_key)
-        if cached is not None:
-            return cached
+        return self._cached('lastfm_similar', artist_name, self._fetch_similar_artists) or {}
 
-        result = self._fetch_similar_artists(artist_name)
-        self.cache.set(cache_key, result, LASTFM_TTL)
-        return result
+    def get_top_tags(self, artist_name: str) -> dict[str, int]:
+        """
+        Return {tag_lower: count} for an artist; counts are 0–100, relative to
+        the artist's most-applied tag. {} when there is no data.
+        """
+        return self._cached('lastfm_tags', artist_name, self._fetch_top_tags) or {}
 
-    def _fetch_similar_artists(self, artist_name: str) -> dict[str, float]:
-        try:
-            resp = requests.get(
-                BASE_URL,
-                params={
-                    'method': 'artist.getSimilar',
-                    'artist': artist_name,
-                    'api_key': self.api_key,
-                    'format': 'json',
-                    'limit': MAX_SIMILAR,
-                    'autocorrect': 1,
-                },
-                timeout=10,
-            )
-            resp.raise_for_status()
-        except requests.RequestException as e:
-            logger.warning(f'Last.fm artist.getSimilar error for "{artist_name}": {e}')
-            return {}
+    def _fetch_top_tags(self, artist_name: str) -> Optional[dict[str, int]]:
+        data = self._request('artist.getTopTags', artist_name, autocorrect=1)
+        if data is None:
+            return None
+        tags: dict[str, int] = {}
+        for entry in data.get('toptags', {}).get('tag', []):
+            name = entry.get('name', '').strip().lower()
+            try:
+                count = int(entry.get('count', 0))
+            except (ValueError, TypeError):
+                count = 0
+            if name and count > 0:
+                tags[name] = count
+        return tags
 
-        similar = resp.json().get('similarartists', {}).get('artist', [])
+    def _fetch_similar_artists(self, artist_name: str) -> Optional[dict[str, float]]:
+        data = self._request('artist.getSimilar', artist_name, limit=MAX_SIMILAR, autocorrect=1)
+        if data is None:
+            return None
         result: dict[str, float] = {}
-        for entry in similar:
+        for entry in data.get('similarartists', {}).get('artist', []):
             name = entry.get('name', '').strip()
             try:
                 weight = float(entry.get('match', 0))
@@ -111,48 +143,20 @@ class LastFmClient:
         return result
 
     def _fetch_artist_listeners(self, artist_name: str) -> Optional[int]:
-        try:
-            resp = requests.get(
-                BASE_URL,
-                params={
-                    'method': 'artist.getInfo',
-                    'artist': artist_name,
-                    'api_key': self.api_key,
-                    'format': 'json',
-                },
-                timeout=10,
-            )
-            resp.raise_for_status()
-        except requests.RequestException as e:
-            logger.warning(f'Last.fm artist.getInfo error for "{artist_name}": {e}')
+        data = self._request('artist.getInfo', artist_name)
+        if data is None:
             return None
-
-        artist_info = resp.json().get('artist', {})
         try:
-            listeners = int(artist_info.get('stats', {}).get('listeners', 0))
-            return listeners if listeners > 0 else None
+            return int(data.get('artist', {}).get('stats', {}).get('listeners', 0))
         except (ValueError, TypeError):
             return None
 
-    def _fetch_popularity_scores(self, artist_name: str) -> dict[str, float]:
-        try:
-            resp = requests.get(
-                BASE_URL,
-                params={
-                    'method': 'artist.getTopTracks',
-                    'artist': artist_name,
-                    'api_key': self.api_key,
-                    'format': 'json',
-                    'limit': MAX_TRACKS,
-                },
-                timeout=10,
-            )
-            resp.raise_for_status()
-        except requests.RequestException as e:
-            logger.warning(f'Last.fm API error for "{artist_name}": {e}')
-            return {}
+    def _fetch_popularity_scores(self, artist_name: str) -> Optional[dict[str, float]]:
+        data = self._request('artist.getTopTracks', artist_name, limit=MAX_TRACKS)
+        if data is None:
+            return None
 
-        tracks = resp.json().get('toptracks', {}).get('track', [])
+        tracks = data.get('toptracks', {}).get('track', [])
         if not tracks:
             logger.debug(f'Last.fm: no tracks found for "{artist_name}"')
             return {}

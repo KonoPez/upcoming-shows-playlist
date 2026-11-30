@@ -9,6 +9,8 @@ python -m repair unpin-setlist NAME
 python -m repair pins                            list every pin
 python -m repair refresh NAME                    drop NAME's cached discography / setlist / Last.fm / lineups
 python -m repair audit NAME                      setlist.fm / Last.fm names that match no Spotify track
+python -m repair forget-plays NAME...            delete NAME's recorded plays (familiarity starts over)
+python -m repair forget-plays --discovery-playlist   ...for every artist in the current discovery playlist
 
 Add --json to any command for machine-readable output.
 """
@@ -220,6 +222,34 @@ def cmd_audit(cache: Cache, args) -> None:
     _emit(result, args.json, text)
 
 
+def cmd_forget_plays(cache: Cache, args) -> None:
+    if bool(args.names) == args.discovery_playlist:
+        sys.exit('Give either artist NAMEs or --discovery-playlist.')
+
+    if args.discovery_playlist:
+        if not config.discovery_playlist_id:
+            sys.exit('No discovery playlist configured yet. Run --discover first.')
+        from spotify_client.client import SpotifyClient
+        artists = SpotifyClient(_spotify()).get_playlist_artists(config.discovery_playlist_id)
+        if not artists:
+            sys.exit('Discovery playlist is empty or could not be fetched.')
+    else:
+        artists = [(_require_artist(cache, name), name) for name in args.names]
+
+    counts = cache.get_artist_play_counts()
+    rows = [{'name': name, 'artist_id': aid, 'plays': counts.get(aid, 0)} for aid, name in artists]
+    deleted = 0 if args.dry_run else cache.delete_artist_plays([aid for aid, _ in artists])
+    result = {'dry_run': args.dry_run, 'artists': rows, 'deleted': deleted}
+
+    def text(r):
+        for row in r['artists']:
+            print(f"  {row['name']:<30} {row['plays']:>4} plays  ({row['artist_id']})")
+        total = sum(row['plays'] for row in r['artists'])
+        print(f"Would delete {total} plays (dry run)" if r['dry_run'] else f"Deleted {r['deleted']} plays")
+
+    _emit(result, args.json, text)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog='python -m repair', description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -247,6 +277,11 @@ def main() -> None:
     add('pins', cmd_pins, 'List every pin')
     add('refresh', cmd_refresh, "Drop one artist's cached data").add_argument('name')
     add('audit', cmd_audit, 'Song names that match no Spotify track').add_argument('name')
+    p = add('forget-plays', cmd_forget_plays, "Delete artists' recorded plays")
+    p.add_argument('names', nargs='*', metavar='NAME')
+    p.add_argument('--discovery-playlist', action='store_true',
+                   help='Every artist in the current discovery playlist')
+    p.add_argument('--dry-run', action='store_true', help='Show what would be deleted')
 
     args = parser.parse_args()
     args.fn(Cache(), args)

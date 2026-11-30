@@ -2,7 +2,7 @@
 Tests for spotify_client/client.py — pure-logic methods only, no API calls.
 """
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
@@ -789,3 +789,17 @@ class TestDiscographyFetchFailures:
         }
         ids = {t.id for t in client.get_artist_tracks('artist1', cache)}
         assert ids == {'a1-t', 'a2-t'}
+
+
+# ── get_recently_played_with_artists ──────────────────────────────────────────
+
+def test_recently_played_keeps_the_context_each_play_came_from(client):
+    raw = [
+        {'track': {'id': 't1', 'artists': [{'id': 'a1'}]}, 'played_at': '2026-11-29T10:00:00Z',
+         'context': {'type': 'playlist', 'uri': 'spotify:playlist:disc'}},
+        {'track': {'id': 't2', 'artists': [{'id': 'a2'}]}, 'played_at': '2026-11-29T11:00:00Z',
+         'context': None},
+    ]
+    with patch.object(client, '_get_recently_played_raw', return_value=raw):
+        plays = client.get_recently_played_with_artists(cache=MagicMock())
+    assert [p['context_uri'] for p in plays] == ['spotify:playlist:disc', None]

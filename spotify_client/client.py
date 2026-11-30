@@ -427,7 +427,7 @@ class SpotifyClient:
     def get_recently_played_with_artists(self, cache: Cache) -> list[Track]:
         """
         Return play events for local history accumulation.
-        Each entry: {track_id, artist_id, played_at}.
+        Each entry: {track_id, artist_id, played_at, context_uri}.
         Reuses the recently-played response cached by _get_recently_played_raw.
         """
         plays: list[dict] = []
@@ -441,6 +441,7 @@ class SpotifyClient:
                     'track_id': track_id,
                     'artist_id': artists[0].get('id', ''),
                     'played_at': played_at,
+                    'context_uri': (item.get('context') or {}).get('uri'),
                 })
         return plays
 

@@ -5,7 +5,7 @@ Covers:
   - playlist_logic/discovery_weighting.py  — pure scoring and allocation functions
   - cache.get_artist_play_counts           — DB helper used by discovery
   - sources/ticketmaster._concerts_from_event / get_local_events — new TM methods
-  - sources/lastfm.get_artist_listeners    — new Last.fm method
+  - sources/lastfm listeners / similar artists / top tags
   - Regression: every artist selected by select_discovery_artists receives a
     non-zero duration budget from allocate_slots
 """
@@ -21,11 +21,18 @@ from cache import Cache
 from playlist_logic.discovery_weighting import (
     ENJOYMENT_EXPONENT,
     FAMILIARITY_W,
-    POPULARITY_W,
+    SIMILARITY_W,
+    SMALL_ACT_BOOST,
+    SMALL_ACT_LISTENERS,
+    TAG_W,
+    compute_artist_similarity_scores,
     compute_discovery_weights,
+    compute_tag_similarity_scores,
     score_artist_enjoyment,
     select_discovery_artists,
+    small_act_boost,
 )
+from playlist_logic.scoring import FAMILIAR_AT_N_PLAYS
 from playlist_logic.weighting import (
     allocate_slots,
     compute_artist_familiarity_scores,
@@ -81,165 +88,140 @@ def _tm_event(
 # ── score_artist_enjoyment ────────────────────────────────────────────────────
 
 class TestScoreArtistEnjoyment:
-    def test_no_popularity_returns_familiarity(self):
-        assert score_artist_enjoyment(0.8, None) == pytest.approx(0.8)
+    def test_familiarity_alone_is_returned_unchanged(self):
+        assert score_artist_enjoyment(0.6) == pytest.approx(0.6)
 
-    def test_zero_familiarity_no_popularity_is_zero(self):
-        assert score_artist_enjoyment(0.0, None) == 0.0
+    def test_signals_blend_by_declared_weights(self):
+        expected = (FAMILIARITY_W * 0.2 + SIMILARITY_W * 0.5 + TAG_W * 0.8) / (FAMILIARITY_W + SIMILARITY_W + TAG_W)
+        assert score_artist_enjoyment(0.2, 0.5, 0.8) == pytest.approx(expected)
 
-    def test_both_signals_blended(self):
-        fam, pop = 1.0, 0.0
-        expected = (FAMILIARITY_W * fam + POPULARITY_W * pop) / (FAMILIARITY_W + POPULARITY_W)
-        assert abs(score_artist_enjoyment(fam, pop) - expected) < 1e-9
+    def test_missing_signal_drops_out_of_the_denominator(self):
+        # No tags is "no data", not a zero tag match.
+        assert score_artist_enjoyment(0.0, 0.5, None) == pytest.approx(
+            SIMILARITY_W * 0.5 / (FAMILIARITY_W + SIMILARITY_W)
+        )
 
-    def test_full_familiarity_and_popularity_is_one(self):
-        assert abs(score_artist_enjoyment(1.0, 1.0) - 1.0) < 1e-9
+    def test_full_signals_score_one_for_a_big_act(self):
+        assert score_artist_enjoyment(1.0, 1.0, 1.0, listeners=1_000_000) == pytest.approx(1.0)
 
-    def test_higher_familiarity_raises_score(self):
-        lo = score_artist_enjoyment(0.2, 0.5)
-        hi = score_artist_enjoyment(0.8, 0.5)
-        assert hi > lo
+    def test_each_taste_signal_raises_the_score(self):
+        base = score_artist_enjoyment(0.2, 0.2, 0.2)
+        assert score_artist_enjoyment(0.8, 0.2, 0.2) > base
+        assert score_artist_enjoyment(0.2, 0.8, 0.2) > base
+        assert score_artist_enjoyment(0.2, 0.2, 0.8) > base
 
-    def test_higher_popularity_raises_score(self):
-        lo = score_artist_enjoyment(0.5, 0.2)
-        hi = score_artist_enjoyment(0.5, 0.8)
-        assert hi > lo
+    def test_listeners_only_add_the_small_act_boost(self):
+        assert score_artist_enjoyment(0.3, 0.3, 0.3, listeners=0) == pytest.approx(
+            score_artist_enjoyment(0.3, 0.3, 0.3) + SMALL_ACT_BOOST
+        )
 
-    def test_weights_sum_to_one_when_both_available(self):
-        # With fam=0 and pop=0, both signals present → score should be 0
-        assert score_artist_enjoyment(0.0, 0.0) == 0.0
 
-    def test_similarity_raises_score(self):
-        without = score_artist_enjoyment(0.0, None, similarity=None)
-        with_sim = score_artist_enjoyment(0.0, None, similarity=1.0)
-        assert with_sim > without
+class TestSmallActBoost:
+    def test_full_boost_with_no_listeners(self):
+        assert small_act_boost(0) == SMALL_ACT_BOOST
 
-    def test_all_three_full_scores_to_one(self):
-        assert score_artist_enjoyment(1.0, 1.0, 1.0) == pytest.approx(1.0)
+    def test_tapers_linearly(self):
+        assert small_act_boost(SMALL_ACT_LISTENERS // 2) == pytest.approx(SMALL_ACT_BOOST / 2)
 
-    def test_normalization_preserves_relative_weight(self):
-        # With only familiarity available, the result should equal familiarity exactly
-        assert score_artist_enjoyment(0.6, None, None) == pytest.approx(0.6)
+    def test_nothing_at_or_beyond_the_cutoff(self):
+        assert small_act_boost(SMALL_ACT_LISTENERS) == 0.0
+        assert small_act_boost(1_000_000) == 0.0
+
+    def test_failed_lookup_earns_nothing(self):
+        # A famous act whose request timed out must not pass for an unknown one.
+        assert small_act_boost(None) == 0.0
+
+    def test_boost_is_small_beside_a_real_taste_match(self):
+        # It should reorder weak matches, not outrank strong ones.
+        assert SMALL_ACT_BOOST < score_artist_enjoyment(0.0, 0.5, 0.5) / 4
 
 
 # ── compute_artist_familiarity_scores ─────────────────────────────────────────
 
 class TestComputeArtistFamiliarityScores:
+    """Discovery's mode: an absolute ceiling of FAMILIAR_AT_N_PLAYS."""
+
+    @staticmethod
+    def _scores(candidates, top, plays):
+        return compute_artist_familiarity_scores(candidates, top, plays, play_ceiling=FAMILIAR_AT_N_PLAYS)
+
     def test_all_zeros_when_no_data(self):
-        scores = compute_artist_familiarity_scores(['a1', 'a2'], {}, {})
-        assert scores == {'a1': 0.0, 'a2': 0.0}
+        assert self._scores(['a1', 'a2'], {}, {}) == {'a1': 0.0, 'a2': 0.0}
 
-    def test_spotify_top_score_used_directly(self):
-        scores = compute_artist_familiarity_scores(['a1'], {'a1': 0.8}, {})
-        assert abs(scores['a1'] - 0.8) < 1e-9
+    def test_spotify_top_score_used_directly_when_log_is_empty(self):
+        assert abs(self._scores(['a1'], {'a1': 0.8}, {})['a1'] - 0.8) < 1e-9
 
-    def test_only_artist_with_plays_scores_one(self):
-        # a1 has 5 plays; nobody else has any. Within candidates, a1 is the max.
-        scores = compute_artist_familiarity_scores(['a1', 'a2'], {}, {'a1': 5})
-        assert abs(scores['a1'] - 1.0) < 1e-9
+    def test_one_play_is_not_full_familiarity(self):
+        # Regression: scaled against the candidate pool, the only candidate
+        # with a play scored 1.0 — a single listen the discovery playlist
+        # itself served was enough to dominate the next playlist.
+        scores = self._scores(['a1', 'a2'], {}, {'a1': 1})
+        assert abs(scores['a1'] - math.log(2) / math.log(FAMILIAR_AT_N_PLAYS + 1)) < 1e-9
+        assert scores['a1'] < 0.25
         assert scores['a2'] == 0.0
 
-    def test_normalization_is_relative_to_candidate_max(self):
-        # a1 has 4 plays, a2 has 8 plays. max is 8.
-        # a1 score = log(5)/log(9), a2 score = log(9)/log(9) = 1.0
-        scores = compute_artist_familiarity_scores(['a1', 'a2'], {}, {'a1': 4, 'a2': 8})
-        expected_a1 = math.log(5) / math.log(9)
-        assert abs(scores['a2'] - 1.0) < 1e-9
-        assert abs(scores['a1'] - expected_a1) < 1e-9
+    def test_score_ignores_how_much_other_candidates_were_played(self):
+        few  = self._scores(['a1', 'a2'], {}, {'a1': 4, 'a2': 0})
+        many = self._scores(['a1', 'a2'], {}, {'a1': 4, 'a2': 25})
+        assert few['a1'] == many['a1']
 
-    def test_candidate_with_few_plays_still_scores_above_zero(self):
-        # Key regression: 3 plays when global max is 500 should still score > 0
-        # because normalization is within the candidate set.
-        # Here, candidate max is also 3, so score should be 1.0.
-        scores = compute_artist_familiarity_scores(
-            ['a1'], {}, {'a1': 3, 'non_candidate': 500}
-        )
-        assert abs(scores['a1'] - 1.0) < 1e-9
+    def test_more_plays_score_higher_until_the_ceiling(self):
+        counts = [1, 5, 15, FAMILIAR_AT_N_PLAYS]
+        scores = self._scores([f'a{n}' for n in counts], {}, {f'a{n}': n for n in counts})
+        values = [scores[f'a{n}'] for n in counts]
+        assert values == sorted(values)
+        assert abs(values[-1] - 1.0) < 1e-9
 
     def test_both_signals_are_blended_not_maxed(self):
-        # Spotify says 0.3; play history (5/5 candidate max) says 1.0. The old
-        # behaviour took the max and reported 1.0, discarding the disagreement;
-        # the blend lands between the two.
-        scores = compute_artist_familiarity_scores(
-            ['a1'], {'a1': 0.3}, {'a1': 5}
-        )
+        scores = self._scores(['a1'], {'a1': 0.3}, {'a1': FAMILIAR_AT_N_PLAYS})
         assert 0.3 < scores['a1'] < 1.0
 
-    def test_discovery_candidates_are_unaffected_by_the_blend(self):
-        # Almost no discovery candidate appears in the user's top-artist lists,
-        # so their score stays exactly the play-history term — the blend cannot
-        # push them under the min-score floor.
-        scores = compute_artist_familiarity_scores(['a1', 'a2'], {}, {'a1': 8, 'a2': 4})
-        assert abs(scores['a1'] - 1.0) < 1e-9
-        assert abs(scores['a2'] - math.log(5) / math.log(9)) < 1e-9
-
     def test_artists_not_in_top_scores_or_plays_score_zero(self):
-        scores = compute_artist_familiarity_scores(['a1', 'a2', 'a3'], {'a2': 0.5}, {})
+        scores = self._scores(['a1', 'a2', 'a3'], {'a2': 0.5}, {})
         assert scores['a1'] == 0.0
         assert scores['a3'] == 0.0
 
     def test_output_keys_match_candidate_ids(self):
         candidates = ['x', 'y', 'z']
-        scores = compute_artist_familiarity_scores(candidates, {}, {})
-        assert set(scores.keys()) == set(candidates)
+        assert set(self._scores(candidates, {}, {})) == set(candidates)
 
 
 # ── select_discovery_artists ──────────────────────────────────────────────────
 
 class TestSelectDiscoveryArtists:
-    def test_returns_tuple_of_ids_and_scores(self):
-        ids, scores = select_discovery_artists(['a1'], {'a1': 0.8}, {}, 10, 0.1)
-        assert isinstance(ids, list)
-        assert isinstance(scores, dict)
-
-    def test_below_floor_excluded(self):
-        fam = {'a1': 0.5, 'a2': 0.05}   # a2 below 0.1 floor
-        ids, _ = select_discovery_artists(['a1', 'a2'], fam, {}, 10, 0.10)
-        assert 'a1' in ids
-        assert 'a2' not in ids
-
     def test_cap_respected(self):
-        fam = {f'a{i}': 0.9 - i * 0.05 for i in range(15)}
-        ids, _ = select_discovery_artists(list(fam.keys()), fam, {}, 10, 0.0)
-        assert len(ids) == 10
+        artists = {f'a{i}': _artist(f'a{i}', 10) for i in range(15)}
+        scores = {aid: 0.9 - i * 0.05 for i, aid in enumerate(artists)}
+        assert len(select_discovery_artists(artists, scores, _TODAY, 10)) == 10
 
-    def test_ordered_by_score_descending(self):
-        fam = {'a1': 0.3, 'a2': 0.9, 'a3': 0.6}
-        ids, _ = select_discovery_artists(['a1', 'a2', 'a3'], fam, {}, 10, 0.0)
-        assert ids == ['a2', 'a3', 'a1']
+    def test_returns_the_allocation_weights(self):
+        artists = {'a1': _artist('a1', 10), 'a2': _artist('a2', 30)}
+        scores = {'a1': 0.5, 'a2': 0.8}
+        assert select_discovery_artists(artists, scores, _TODAY, 10) == \
+            compute_discovery_weights(artists, scores, _TODAY)
 
-    def test_scores_dict_matches_selected_ids(self):
-        fam = {'a1': 0.8, 'a2': 0.5}
-        ids, scores = select_discovery_artists(['a1', 'a2'], fam, {}, 10, 0.0)
-        assert set(scores.keys()) == set(ids)
+    def test_proximity_decides_between_equal_matches(self):
+        artists = {'soon': _artist('soon', 3), 'later': _artist('later', 56)}
+        selected = select_discovery_artists(artists, {'soon': 0.3, 'later': 0.3}, _TODAY, 1)
+        assert list(selected) == ['soon']
 
-    def test_all_below_floor_returns_empty(self):
-        fam = {'a1': 0.05, 'a2': 0.02}
-        ids, scores = select_discovery_artists(['a1', 'a2'], fam, {}, 10, 0.10)
-        assert ids == []
-        assert scores == {}
+    def test_a_good_match_this_week_beats_a_slightly_better_one_in_two_months(self):
+        # Regression: selection on enjoyment alone spent slots on shows 56
+        # days out that then drew about a minute each.
+        artists = {'near': _artist('near', 4), 'far': _artist('far', 56)}
+        selected = select_discovery_artists(artists, {'near': 0.12, 'far': 0.15}, _TODAY, 1)
+        assert list(selected) == ['near']
+
+    def test_no_floor_keeps_low_scores(self):
+        artists = {'a1': _artist('a1', 5)}
+        assert 'a1' in select_discovery_artists(artists, {'a1': 0.01}, _TODAY, 10)
+
+    def test_artists_with_no_signal_are_left_out(self):
+        artists = {'a1': _artist('a1', 5), 'a2': _artist('a2', 5)}
+        assert list(select_discovery_artists(artists, {'a1': 0.2, 'a2': 0.0}, _TODAY, 10)) == ['a1']
 
     def test_empty_candidates_returns_empty(self):
-        ids, scores = select_discovery_artists([], {}, {}, 10, 0.1)
-        assert ids == [] and scores == {}
-
-    def test_raw_listeners_used_for_scoring(self):
-        # a1: high familiarity, low popularity
-        # a2: low familiarity, high popularity (1M listeners vs a1's 1k)
-        fam = {'a1': 0.8, 'a2': 0.1}
-        listeners = {'a1': 1_000, 'a2': 1_000_000}
-        ids, scores = select_discovery_artists(['a1', 'a2'], fam, listeners, 10, 0.0)
-        # a1 should still lead due to familiarity weight dominance (0.75)
-        assert ids[0] == 'a1'
-        # but a2's score is boosted by popularity vs having no listeners
-        _, scores_no_pop = select_discovery_artists(['a1', 'a2'], fam, {}, 10, 0.0)
-        assert scores['a2'] > scores_no_pop['a2']
-
-    def test_without_lastfm_familiarity_carries_full_weight(self):
-        fam = {'a1': 0.6}
-        ids, scores = select_discovery_artists(['a1'], fam, {}, 10, 0.0)
-        # No popularity data → score_artist_enjoyment returns familiarity directly
-        assert abs(scores['a1'] - 0.6) < 1e-9
+        assert select_discovery_artists({}, {}, _TODAY, 10) == {}
 
 
 # ── compute_discovery_weights ─────────────────────────────────────────────────
@@ -373,6 +355,45 @@ class TestGetArtistPlayCounts:
         counts = cache.get_artist_play_counts()
         assert counts['a1'] == 2
         assert counts['a2'] == 1
+
+
+    def test_excluded_context_is_not_counted(self, cache):
+        discovery = 'spotify:playlist:disc'
+        cache.record_plays([
+            {'track_id': 't1', 'artist_id': 'a1', 'played_at': '2024-01-01T10:00:00Z', 'context_uri': discovery},
+            {'track_id': 't2', 'artist_id': 'a1', 'played_at': '2024-01-02T10:00:00Z', 'context_uri': 'spotify:album:x'},
+            {'track_id': 't3', 'artist_id': 'a2', 'played_at': '2024-01-03T10:00:00Z', 'context_uri': discovery},
+        ])
+        assert cache.get_artist_play_counts(exclude_context=discovery) == {'a1': 1}
+        assert cache.get_artist_play_counts() == {'a1': 2, 'a2': 1}
+
+    def test_plays_without_context_are_still_counted_when_excluding(self, cache):
+        # Rows from before context was recorded can't be attributed either way.
+        cache.record_plays([{'track_id': 't1', 'artist_id': 'a1', 'played_at': '2024-01-01T10:00:00Z'}])
+        assert cache.get_artist_play_counts(exclude_context='spotify:playlist:disc') == {'a1': 1}
+
+    def test_delete_artist_plays_removes_only_those_artists(self, cache):
+        cache.record_plays([
+            {'track_id': 't1', 'artist_id': 'a1', 'played_at': '2024-01-01T10:00:00Z'},
+            {'track_id': 't2', 'artist_id': 'a1', 'played_at': '2024-01-02T10:00:00Z'},
+            {'track_id': 't3', 'artist_id': 'a2', 'played_at': '2024-01-03T10:00:00Z'},
+        ])
+        assert cache.delete_artist_plays(['a1']) == 2
+        assert cache.get_artist_play_counts() == {'a2': 1}
+
+    def test_migrates_a_play_history_table_without_context(self, tmp_path):
+        import sqlite3
+        db = tmp_path / 'old.db'
+        conn = sqlite3.connect(db)
+        conn.execute('CREATE TABLE play_history (track_id TEXT NOT NULL, artist_id TEXT NOT NULL, '
+                     'played_at TEXT NOT NULL, PRIMARY KEY (track_id, played_at))')
+        conn.execute("INSERT INTO play_history VALUES ('t1', 'a1', '2024-01-01T10:00:00Z')")
+        conn.commit()
+        conn.close()
+        cache = Cache(db_path=db)
+        cache.record_plays([{'track_id': 't2', 'artist_id': 'a1', 'played_at': '2024-01-02T10:00:00Z',
+                             'context_uri': 'spotify:playlist:disc'}])
+        assert cache.get_artist_play_counts(exclude_context='spotify:playlist:disc') == {'a1': 1}
 
 
 # ── _concerts_from_event ──────────────────────────────────────────────────────
@@ -537,236 +558,232 @@ class TestGetLocalEvents:
         assert call_kwargs['radius'] == '75'
 
 
-# ── LastFmClient.get_artist_listeners ─────────────────────────────────────────
+# ── LastFmClient listeners / similar / tags ───────────────────────────────────
+
+def _lastfm_client(stored=None):
+    from sources.lastfm import LastFmClient
+    cache = MagicMock()
+    cache.get.return_value = stored
+    return LastFmClient('fake-key', cache), cache
+
+
+def _lastfm_response(payload):
+    resp = MagicMock()
+    resp.json.return_value = payload
+    resp.raise_for_status.return_value = None
+    return resp
+
+
+_NOT_FOUND = {'error': 6, 'message': 'The artist you supplied could not be found', 'links': []}
+
 
 class TestGetArtistListeners:
-    def _client(self, stored=None):
-        from sources.lastfm import LastFmClient
-        cache = MagicMock()
-        cache.get.return_value = stored
-        return LastFmClient('fake-key', cache)
-
     def _response(self, listeners: int):
         return {'artist': {'stats': {'listeners': str(listeners), 'playcount': '999'}}}
 
     def test_returns_listener_count(self):
-        from sources.lastfm import LastFmClient
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = self._response(500_000)
-        mock_resp.raise_for_status.return_value = None
-        with patch('sources.lastfm.requests.get', return_value=mock_resp):
-            result = self._client().get_artist_listeners('Artist')
-        assert result == 500_000
+        client, _ = _lastfm_client()
+        with patch('sources.lastfm.requests.get', return_value=_lastfm_response(self._response(500_000))):
+            assert client.get_artist_listeners('Artist') == 500_000
 
     def test_returns_cached_result_without_api_call(self):
-        client = self._client(stored=250_000)
+        client, _ = _lastfm_client(stored=250_000)
         with patch('sources.lastfm.requests.get') as mock_get:
-            result = client.get_artist_listeners('Artist')
+            assert client.get_artist_listeners('Artist') == 250_000
             mock_get.assert_not_called()
-        assert result == 250_000
 
-    def test_cached_sentinel_minus_one_returns_none(self):
-        # -1 is stored when a previous fetch returned no data, to avoid re-hitting the API
-        client = self._client(stored=-1)
-        with patch('sources.lastfm.requests.get') as mock_get:
-            result = client.get_artist_listeners('Artist')
-            mock_get.assert_not_called()
-        assert result is None
+    def test_unknown_artist_is_zero_listeners_and_cached(self):
+        client, cache = _lastfm_client()
+        with patch('sources.lastfm.requests.get', return_value=_lastfm_response(_NOT_FOUND)):
+            assert client.get_artist_listeners('Artist') == 0
+        assert cache.set.call_args[0][1] == 0
 
-    def test_api_error_returns_none(self):
+    def test_failure_is_none_and_not_cached(self):
         import requests as req
-        client = self._client()
+        client, cache = _lastfm_client()
+        with patch('sources.lastfm.requests.get', side_effect=req.RequestException('timeout')):
+            assert client.get_artist_listeners('Artist') is None
+        cache.set.assert_not_called()
+
+    def test_other_api_errors_are_failures(self):
+        client, cache = _lastfm_client()
         with patch('sources.lastfm.requests.get',
-                   side_effect=req.RequestException('timeout')):
-            result = client.get_artist_listeners('Artist')
-        assert result is None
+                   return_value=_lastfm_response({'error': 29, 'message': 'Rate limit exceeded'})):
+            assert client.get_artist_listeners('Artist') is None
+        cache.set.assert_not_called()
 
-    def test_zero_listeners_returns_none(self):
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = self._response(0)
-        mock_resp.raise_for_status.return_value = None
-        with patch('sources.lastfm.requests.get', return_value=mock_resp):
-            result = self._client().get_artist_listeners('Artist')
-        assert result is None
+    def test_legacy_sentinel_reads_as_zero(self):
+        client, _ = _lastfm_client(stored=-1)
+        with patch('sources.lastfm.requests.get') as mock_get:
+            assert client.get_artist_listeners('Artist') == 0
+            mock_get.assert_not_called()
 
-    def test_result_cached_after_fetch(self):
-        from sources.lastfm import LastFmClient
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = self._response(100_000)
-        mock_resp.raise_for_status.return_value = None
-        cache = MagicMock()
-        cache.get.return_value = None
-        client = LastFmClient('fake-key', cache)
-        with patch('sources.lastfm.requests.get', return_value=mock_resp):
-            client.get_artist_listeners('Artist')
-        cache.set.assert_called_once()
-        stored_value = cache.set.call_args[0][1]
-        assert stored_value == 100_000
-
-    def test_none_result_cached_as_sentinel(self):
-        from sources.lastfm import LastFmClient
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = self._response(0)   # 0 → None
-        mock_resp.raise_for_status.return_value = None
-        cache = MagicMock()
-        cache.get.return_value = None
-        client = LastFmClient('fake-key', cache)
-        with patch('sources.lastfm.requests.get', return_value=mock_resp):
-            client.get_artist_listeners('Artist')
-        stored_value = cache.set.call_args[0][1]
-        assert stored_value == -1   # sentinel stored, not None
-
-
-# ── LastFmClient.get_similar_artists ─────────────────────────────────────────
 
 class TestGetSimilarArtists:
-    def _client(self, stored=None):
-        from sources.lastfm import LastFmClient
-        cache = MagicMock()
-        cache.get.return_value = stored
-        return LastFmClient('fake-key', cache)
-
     def _response(self, pairs):
-        """pairs: list of (name, match_score)"""
-        return {
-            'similarartists': {
-                'artist': [{'name': n, 'match': str(m)} for n, m in pairs]
-            }
-        }
+        return {'similarartists': {'artist': [{'name': n, 'match': str(m)} for n, m in pairs]}}
 
-    def test_returns_name_weight_dict(self):
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = self._response([('Radiohead', '0.9'), ('Portishead', '0.7')])
-        mock_resp.raise_for_status.return_value = None
-        with patch('sources.lastfm.requests.get', return_value=mock_resp):
-            result = self._client().get_similar_artists('Massive Attack')
+    def test_returns_lowercased_name_weight_dict(self):
+        client, _ = _lastfm_client()
+        with patch('sources.lastfm.requests.get',
+                   return_value=_lastfm_response(self._response([('Radiohead', 0.9), ('Portishead', 0.7)]))):
+            result = client.get_similar_artists('Massive Attack')
         assert result == {'radiohead': pytest.approx(0.9), 'portishead': pytest.approx(0.7)}
 
-    def test_names_are_lowercased(self):
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = self._response([('Nine Inch Nails', '0.8')])
-        mock_resp.raise_for_status.return_value = None
-        with patch('sources.lastfm.requests.get', return_value=mock_resp):
-            result = self._client().get_similar_artists('Artist')
-        assert 'nine inch nails' in result
+    def test_requests_the_full_list(self):
+        from sources.lastfm import MAX_SIMILAR
+        client, _ = _lastfm_client()
+        with patch('sources.lastfm.requests.get', return_value=_lastfm_response(self._response([]))) as mock_get:
+            client.get_similar_artists('Artist')
+        assert mock_get.call_args[1]['params']['limit'] == MAX_SIMILAR == 250
 
     def test_returns_cached_without_api_call(self):
-        cached = {'bon iver': 0.85}
-        client = self._client(stored=cached)
+        client, _ = _lastfm_client(stored={'bon iver': 0.85})
         with patch('sources.lastfm.requests.get') as mock_get:
-            result = client.get_similar_artists('Artist')
+            assert client.get_similar_artists('Artist') == {'bon iver': 0.85}
             mock_get.assert_not_called()
-        assert result == cached
-
-    def test_api_error_returns_empty(self):
-        import requests as req
-        with patch('sources.lastfm.requests.get', side_effect=req.RequestException('timeout')):
-            result = self._client().get_similar_artists('Artist')
-        assert result == {}
-
-    def test_empty_response_returns_empty(self):
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = {'similarartists': {'artist': []}}
-        mock_resp.raise_for_status.return_value = None
-        with patch('sources.lastfm.requests.get', return_value=mock_resp):
-            result = self._client().get_similar_artists('Artist')
-        assert result == {}
 
     def test_zero_weight_entries_excluded(self):
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = self._response([('Good Artist', '0.8'), ('Zero Artist', '0.0')])
-        mock_resp.raise_for_status.return_value = None
-        with patch('sources.lastfm.requests.get', return_value=mock_resp):
-            result = self._client().get_similar_artists('Artist')
-        assert 'zero artist' not in result
+        client, _ = _lastfm_client()
+        with patch('sources.lastfm.requests.get',
+                   return_value=_lastfm_response(self._response([('Good', 0.8), ('Zero', 0.0)]))):
+            assert 'zero' not in client.get_similar_artists('Artist')
 
-    def test_result_cached_after_fetch(self):
-        from sources.lastfm import LastFmClient
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = self._response([('Some Artist', '0.5')])
-        mock_resp.raise_for_status.return_value = None
-        cache = MagicMock()
-        cache.get.return_value = None
-        client = LastFmClient('fake-key', cache)
-        with patch('sources.lastfm.requests.get', return_value=mock_resp):
-            client.get_similar_artists('Artist')
-        cache.set.assert_called_once()
+    def test_failure_returns_empty_and_is_not_cached(self):
+        import requests as req
+        client, cache = _lastfm_client()
+        with patch('sources.lastfm.requests.get', side_effect=req.RequestException('timeout')):
+            assert client.get_similar_artists('Artist') == {}
+        cache.set.assert_not_called()
+
+    def test_unknown_artist_is_cached_as_empty(self):
+        client, cache = _lastfm_client()
+        with patch('sources.lastfm.requests.get', return_value=_lastfm_response(_NOT_FOUND)):
+            assert client.get_similar_artists('Artist') == {}
+        assert cache.set.call_args[0][1] == {}
+
+
+class TestGetTopTags:
+    def test_returns_lowercased_tag_counts(self):
+        client, cache = _lastfm_client()
+        payload = {'toptags': {'tag': [{'name': 'Dream Pop', 'count': 100}, {'name': 'shoegaze', 'count': 92},
+                                       {'name': 'unused', 'count': 0}]}}
+        with patch('sources.lastfm.requests.get', return_value=_lastfm_response(payload)):
+            assert client.get_top_tags('Boyish') == {'dream pop': 100, 'shoegaze': 92}
+        assert cache.set.call_args[0][0] == 'lastfm_tags:boyish'
+
+    def test_failure_returns_empty_and_is_not_cached(self):
+        import requests as req
+        client, cache = _lastfm_client()
+        with patch('sources.lastfm.requests.get', side_effect=req.RequestException('timeout')):
+            assert client.get_top_tags('Artist') == {}
+        cache.set.assert_not_called()
+
+
+class TestRequestPacing:
+    def test_back_to_back_requests_are_spaced(self):
+        from sources.lastfm import REQUEST_DELAY
+        client, _ = _lastfm_client()
+        with patch('sources.lastfm.requests.get', return_value=_lastfm_response({'toptags': {'tag': []}})), \
+             patch('sources.lastfm.time.sleep') as sleep:
+            client.get_top_tags('A')
+            client.get_top_tags('B')
+        assert sleep.call_count == 1
+        assert 0 < sleep.call_args[0][0] <= REQUEST_DELAY
 
 
 # ── compute_artist_similarity_scores ─────────────────────────────────────────
 
+def _fake_lastfm(similar=None, tags=None):
+    lastfm = MagicMock()
+    lastfm.get_similar_artists.side_effect = lambda name: (similar or {}).get(name, {})
+    lastfm.get_top_tags.side_effect = lambda name: (tags or {}).get(name, {})
+    return lastfm
+
+
 class TestComputeArtistSimilarityScores:
-    from playlist_logic.discovery_weighting import compute_artist_similarity_scores
+    def test_naming_one_of_your_artists_counts(self):
+        lastfm = _fake_lastfm({'Candidate': {'radiohead': 0.9}})
+        raw = 0.9 * 1.0
+        result = compute_artist_similarity_scores(['Candidate'], {'radiohead': 1.0}, lastfm)
+        assert result['candidate'] == pytest.approx(raw / (raw + 1))
 
-    def _run(self, candidate_names, taste_profile, similar_map):
-        """
-        similar_map: {artist_name: {similar_name_lower: weight}}
-        """
-        from playlist_logic.discovery_weighting import compute_artist_similarity_scores
-        lastfm = MagicMock()
-        lastfm.get_similar_artists.side_effect = lambda name: similar_map.get(name, {})
-        return compute_artist_similarity_scores(candidate_names, taste_profile, lastfm)
+    def test_sharing_a_neighbour_with_your_artist_counts(self):
+        # Two steps: Candidate -> Thom Yorke <- Radiohead.
+        lastfm = _fake_lastfm({'radiohead': {'thom yorke': 0.8}, 'Candidate': {'thom yorke': 0.5}})
+        raw = 0.5 * (0.8 * 1.0)
+        result = compute_artist_similarity_scores(['Candidate'], {'radiohead': 1.0}, lastfm)
+        assert result['candidate'] == pytest.approx(raw / (raw + 1))
 
-    def test_unknown_artist_scores_zero(self):
-        result = self._run(['Unknown'], taste_profile={}, similar_map={'Unknown': {}})
-        assert result['unknown'] == 0.0
+    def test_strongest_route_to_a_neighbour_wins(self):
+        lastfm = _fake_lastfm({
+            'a': {'shared': 0.9}, 'b': {'shared': 0.2},
+            'Candidate': {'shared': 1.0},
+        })
+        raw = 1.0 * (0.9 * 0.5)
+        result = compute_artist_similarity_scores(['Candidate'], {'a': 0.5, 'b': 1.0}, lastfm)
+        assert result['candidate'] == pytest.approx(raw / (raw + 1))
 
-    def test_artist_similar_to_known_scores_above_zero(self):
-        taste = {'radiohead': 1.0}
-        similar = {'Candidate': {'radiohead': 0.9}}
-        result = self._run(['Candidate'], taste, similar)
-        assert result['candidate'] > 0.0
+    def test_score_does_not_depend_on_other_candidates(self):
+        # Regression: normalising across the pool turned the only weak match into 1.0.
+        similar = {'Weak': {'radiohead': 0.2}, 'Strong': {'radiohead': 1.0}}
+        alone = compute_artist_similarity_scores(['Weak'], {'radiohead': 1.0}, _fake_lastfm(similar))
+        together = compute_artist_similarity_scores(['Weak', 'Strong'], {'radiohead': 1.0}, _fake_lastfm(similar))
+        assert alone['weak'] == together['weak'] < 0.25
+
+    def test_only_the_strongest_neighbours_count(self):
+        from playlist_logic.discovery_weighting import CANDIDATE_NEIGHBOURS
+        weak_tail = {f'other{i}': 0.01 for i in range(CANDIDATE_NEIGHBOURS)}
+        lastfm = _fake_lastfm({'Candidate': {**weak_tail, 'radiohead': 0.005}})
+        result = compute_artist_similarity_scores(['Candidate'], {'radiohead': 1.0}, lastfm)
+        assert result['candidate'] == 0.0
+
+    def test_no_similar_artists_is_no_data(self):
+        result = compute_artist_similarity_scores(['Unknown'], {'radiohead': 1.0}, _fake_lastfm())
+        assert result['unknown'] is None
+
+    def test_unrelated_similar_artists_score_zero(self):
+        lastfm = _fake_lastfm({'Candidate': {'someone else': 0.9}})
+        assert compute_artist_similarity_scores(['Candidate'], {'radiohead': 1.0}, lastfm)['candidate'] == 0.0
 
     def test_result_keys_are_lowercased(self):
-        # Regression: keys must be lowercased so callers looking up by
-        # artist_name.lower() (as cmd_discover does) actually match. A
-        # capitalized candidate name must not silently score 0.
-        taste = {'radiohead': 1.0}
-        similar = {'Massive Attack': {'radiohead': 0.9}}
-        result = self._run(['Massive Attack'], taste, similar)
-        assert 'Massive Attack' not in result
-        assert result['massive attack'] > 0.0
+        lastfm = _fake_lastfm({'Massive Attack': {'radiohead': 0.9}})
+        result = compute_artist_similarity_scores(['Massive Attack'], {'radiohead': 1.0}, lastfm)
+        assert set(result) == {'massive attack'}
 
-    def test_higher_taste_match_gives_higher_score(self):
-        # Both candidates must be scored in the same _run call so they share
-        # the same log-normalisation denominator (max_raw across the set).
-        # Scoring them in separate calls would trivially normalise each
-        # single candidate to 1.0, making the assertion tautological.
-        taste = {'radiohead': 1.0, 'portishead': 0.5}
-        similar = {
-            'Strong': {'radiohead': 0.9},   # raw = 0.9 * 1.0 = 0.9
-            'Weak':   {'portishead': 0.3},  # raw = 0.3 * 0.5 = 0.15
-        }
-        result = self._run(['Strong', 'Weak'], taste, similar)
-        assert result['strong'] > result['weak']
+    def test_one_lookup_per_taste_artist_and_candidate(self):
+        lastfm = _fake_lastfm()
+        compute_artist_similarity_scores(['A', 'B', 'C'], {'x': 1.0, 'y': 0.5}, lastfm)
+        assert lastfm.get_similar_artists.call_count == 5
 
-    def test_scores_normalised_between_zero_and_one(self):
-        taste = {'radiohead': 1.0}
-        similar = {
-            'A': {'radiohead': 0.9},
-            'B': {'radiohead': 0.5},
-            'C': {},
-        }
-        result = self._run(['A', 'B', 'C'], taste, similar)
-        for v in result.values():
-            assert 0.0 <= v <= 1.0
 
-    def test_top_scorer_normalises_to_one(self):
-        taste = {'radiohead': 1.0}
-        similar = {'Best': {'radiohead': 1.0}, 'Worse': {'radiohead': 0.5}}
-        result = self._run(['Best', 'Worse'], taste, similar)
-        assert result['best'] == pytest.approx(1.0)
+# ── compute_tag_similarity_scores ────────────────────────────────────────────
 
-    def test_all_zero_raw_scores_returns_all_zero(self):
-        result = self._run(['A', 'B'], taste_profile={}, similar_map={'A': {}, 'B': {}})
-        assert result == {'a': 0.0, 'b': 0.0}
+class TestComputeTagSimilarityScores:
+    def test_matching_tags_score_one(self):
+        tags = {'yours': {'emo': 100, 'indie': 50}, 'Candidate': {'emo': 100, 'indie': 50}}
+        result = compute_tag_similarity_scores(['Candidate'], {'yours': 1.0}, _fake_lastfm(tags=tags))
+        assert result['candidate'] == pytest.approx(1.0)
 
-    def test_get_similar_called_once_per_candidate(self):
-        from playlist_logic.discovery_weighting import compute_artist_similarity_scores
-        lastfm = MagicMock()
-        lastfm.get_similar_artists.return_value = {}
-        compute_artist_similarity_scores(['A', 'B', 'C'], {}, lastfm)
-        assert lastfm.get_similar_artists.call_count == 3
+    def test_disjoint_tags_score_zero(self):
+        tags = {'yours': {'emo': 100}, 'Candidate': {'smooth jazz': 100}}
+        assert compute_tag_similarity_scores(['Candidate'], {'yours': 1.0}, _fake_lastfm(tags=tags))['candidate'] == 0.0
+
+    def test_heavier_taste_artists_shape_the_profile(self):
+        tags = {'loved': {'emo': 100}, 'liked': {'country': 100},
+                'Emo Band': {'emo': 100}, 'Country Band': {'country': 100}}
+        result = compute_tag_similarity_scores(['Emo Band', 'Country Band'], {'loved': 1.0, 'liked': 0.3},
+                                               _fake_lastfm(tags=tags))
+        assert result['emo band'] > result['country band'] > 0
+
+    def test_rarely_applied_tags_are_ignored(self):
+        from playlist_logic.discovery_weighting import MIN_TAG_COUNT
+        tags = {'yours': {'emo': 100}, 'Candidate': {'emo': MIN_TAG_COUNT - 1}}
+        assert compute_tag_similarity_scores(['Candidate'], {'yours': 1.0}, _fake_lastfm(tags=tags))['candidate'] is None
+
+    def test_no_tags_is_no_data(self):
+        tags = {'yours': {'emo': 100}}
+        assert compute_tag_similarity_scores(['Unknown'], {'yours': 1.0}, _fake_lastfm(tags=tags))['unknown'] is None
 
 
 # ── _build_discovery_description ─────────────────────────────────────────────

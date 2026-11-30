@@ -70,7 +70,7 @@ def compute_artist_familiarity_scores(
     candidate_ids: list[str],
     top_scores: dict[str, float],
     play_counts: dict[str, int],
-    normalize_against: Optional[list[str]] = None,
+    play_ceiling: int,
 ) -> dict[str, float]:
     """
     Return {artist_id: familiarity_score} for each candidate.
@@ -84,13 +84,19 @@ def compute_artist_familiarity_scores(
       otherwise:             play_score
       empty play log:        top_score alone, or 0.0 if neither signal has one
 
+    play_score = log(plays + 1) / log(play_ceiling + 1), capped at 1.0, so
+    `play_ceiling` is the play count that counts as fully familiar. It is always
+    an absolute count, never derived from the candidates: discovery once scaled
+    against the most-played candidate, and in a pool of unknowns a single play
+    — often one the discovery playlist itself served — made an artist the
+    maximum and scored them 1.0. Prep passes the user's most-played artist;
+    discovery passes FAMILIAR_AT_N_PLAYS, the same curve tracks use.
+
     An artist missing from `top_scores` is treated as *no opinion*, not as a
     zero. Spotify truncates each window at fifty, so absence there means the
     artist fell off the end of a list, which is not the same claim as "never
     played" — folding it in as a zero would drag down every artist the local
-    log knows well but the top fifty happens to exclude. This is also what
-    keeps the discovery pool unaffected: almost none of those candidates appear
-    in a top list, so their score stays exactly the play-history term it was.
+    log knows well but the top fifty happens to exclude.
 
     Spotify's ranking carries the heavier weight because it is the
     better-founded of the two — it sees every device across the whole window,
@@ -98,31 +104,13 @@ def compute_artist_familiarity_scores(
     happened to catch. But the log carries the finer resolution, which is why
     it must not be dropped: this used to be `max(top_score, play_score)`, and a
     flat top-tier score meant an artist played twice and one played two hundred
-    times both came back at exactly 1.0. On a concert bill, where most acts sit
-    somewhere inside the short-term fifty, that collapsed the signal to a
-    constant and the play counts separating them were thrown away.
-
-    `normalize_against` names the artists whose play counts set the
-    log-normalisation ceiling. It defaults to `candidate_ids` — the relative
-    mode discovery wants, where an artist with 3 plays scores meaningfully if
-    every other candidate also has few or zero plays, since normalising a pool
-    of unknowns against the user's most-listened-to artist overall would flatten
-    them all to zero.
-
-    The prep playlist passes the whole play history instead, making the score
-    absolute. Its candidate set is one concert bill, sometimes two artists, and
-    under the relative mode whichever of them had more plays would score 1.0
-    even on two lifetime listens — and adding a heavily-played artist to the
-    calendar would silently lower everyone else's score.
+    times both came back at exactly 1.0.
     """
-    reference_ids = normalize_against if normalize_against is not None else candidate_ids
-    max_count = max((play_counts.get(aid, 0) for aid in reference_ids), default=0)
     # An empty log is not a log full of zeroes. Before the first few `--update`
-    # runs accumulate history there is nothing to normalise against and no
-    # artist can be told apart, so the term drops out rather than dragging
-    # every score down toward its own uninformative zero.
-    play_log_has_data = max_count > 0
-    log_max = math.log(max_count + 1) if play_log_has_data else 1
+    # runs accumulate history no artist can be told apart, so the term drops out
+    # rather than dragging every score down toward its own uninformative zero.
+    play_log_has_data = play_ceiling > 0 and any(play_counts.values())
+    log_max = math.log(play_ceiling + 1) if play_log_has_data else 1
 
     familiarity: dict[str, float] = {}
     for aid in candidate_ids:
@@ -130,7 +118,8 @@ def compute_artist_familiarity_scores(
         total_w = 0.0
 
         if play_log_has_data:
-            score   += PLAY_LOG_W * (math.log(play_counts.get(aid, 0) + 1) / log_max)
+            play_score = min(math.log(play_counts.get(aid, 0) + 1) / log_max, 1.0)
+            score   += PLAY_LOG_W * play_score
             total_w += PLAY_LOG_W
 
         if aid in top_scores:

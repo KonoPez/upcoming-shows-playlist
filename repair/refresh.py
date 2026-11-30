@@ -13,7 +13,7 @@ from cache import Cache
 from repair.lookup import current_resolution
 from spotify_client.client import _artist_name_key, _artist_tracks_key, cached_artist_name
 
-NAME_KEYED_PREFIXES = ('setlist:', 'lastfm:', 'lastfm_listeners:', 'lastfm_similar:')
+NAME_KEYED_PREFIXES = ('setlist:', 'lastfm:', 'lastfm_listeners:', 'lastfm_similar:', 'lastfm_tags:')
 
 
 def refresh_artist(cache: Cache, name: str) -> dict:

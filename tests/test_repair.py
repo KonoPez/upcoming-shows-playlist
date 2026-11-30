@@ -3,6 +3,7 @@ Tests for the repair package: pins, the resolver/setlist hooks that honour
 them, resolution inspection, per-artist refresh and the signal audit.
 """
 
+import json
 from datetime import date
 from unittest.mock import MagicMock, patch
 
@@ -313,3 +314,37 @@ class TestAudit:
 
     def test_fold(self):
         assert fold('Something’s Gotta  Give!') == "something's gotta give"
+
+
+# ── Forget plays ──────────────────────────────────────────────────────────────
+
+class TestForgetPlays:
+    @staticmethod
+    def _run(cache, *argv):
+        import argparse
+        from repair.__main__ import cmd_forget_plays
+        args = argparse.Namespace(names=list(argv), discovery_playlist=False, dry_run=False, json=True)
+        if '--dry-run' in argv:
+            args.names.remove('--dry-run')
+            args.dry_run = True
+        cmd_forget_plays(cache, args)
+
+    @pytest.fixture
+    def played(self, cache):
+        cache.set('artist_resolve:boyish', 'id-b', DAY)
+        cache.record_plays([
+            {'track_id': 't1', 'artist_id': 'id-b', 'played_at': '2026-11-27T16:50:30Z'},
+            {'track_id': 't2', 'artist_id': 'id-other', 'played_at': '2026-11-27T17:00:00Z'},
+        ])
+        return cache
+
+    def test_deletes_only_the_named_artist(self, played, capsys):
+        self._run(played, 'Boyish')
+        assert json.loads(capsys.readouterr().out)['deleted'] == 1
+        assert played.get_artist_play_counts() == {'id-other': 1}
+
+    def test_dry_run_reports_without_deleting(self, played, capsys):
+        self._run(played, 'Boyish', '--dry-run')
+        out = json.loads(capsys.readouterr().out)
+        assert out['artists'] == [{'name': 'Boyish', 'artist_id': 'id-b', 'plays': 1}]
+        assert played.get_artist_play_counts() == {'id-b': 1, 'id-other': 1}

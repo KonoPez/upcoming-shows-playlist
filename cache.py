@@ -57,6 +57,7 @@ class Cache:
                     track_id    TEXT NOT NULL,
                     artist_id   TEXT NOT NULL,
                     played_at   TEXT NOT NULL,
+                    context_uri TEXT,
                     PRIMARY KEY (track_id, played_at)
                 );
 
@@ -94,6 +95,12 @@ class Cache:
                 conn.execute(
                     'ALTER TABLE manual_concerts ADD COLUMN is_opener INTEGER NOT NULL DEFAULT 0'
                 )
+
+            # Migration: plays recorded before `context_uri` existed stay NULL —
+            # Spotify reported where they were played from, but it was discarded.
+            cols = [r['name'] for r in conn.execute('PRAGMA table_info(play_history)')]
+            if 'context_uri' not in cols:
+                conn.execute('ALTER TABLE play_history ADD COLUMN context_uri TEXT')
 
             # Migration: run_log rows written before `command` existed stay NULL —
             # nothing recorded which playlist they updated, and guessing would let
@@ -178,7 +185,8 @@ class Cache:
     def record_plays(self, plays: list[dict]) -> int:
         """
         Upsert play history entries.
-        Each entry must have: track_id, artist_id, played_at (ISO-8601 string).
+        Each entry must have: track_id, artist_id, played_at (ISO-8601 string),
+        and may have context_uri (the playlist/album/artist it was played from).
         Returns the number of newly inserted rows.
         """
         with self._conn() as conn:
@@ -186,22 +194,37 @@ class Cache:
             for play in plays:
                 try:
                     conn.execute(
-                        'INSERT OR IGNORE INTO play_history (track_id, artist_id, played_at) '
-                        'VALUES (?, ?, ?)',
-                        (play['track_id'], play['artist_id'], play['played_at']),
+                        'INSERT OR IGNORE INTO play_history '
+                        '(track_id, artist_id, played_at, context_uri) VALUES (?, ?, ?, ?)',
+                        (play['track_id'], play['artist_id'], play['played_at'],
+                         play.get('context_uri')),
                     )
                 except sqlite3.Error as e:
                     logger.debug(f'Skipping play record: {e}')
             inserted = conn.total_changes - before
         return inserted
 
-    def get_artist_play_counts(self) -> dict[str, int]:
-        """Return {artist_id: lifetime_play_count} for all artists in play history."""
+    def get_artist_play_counts(self, exclude_context: Optional[str] = None) -> dict[str, int]:
+        """
+        Return {artist_id: lifetime_play_count} for all artists in play history.
+
+        exclude_context drops plays from that context URI. Plays with no
+        recorded context are always counted.
+        """
+        query, params = 'SELECT artist_id, COUNT(*) as cnt FROM play_history', ()
+        if exclude_context:
+            query, params = query + ' WHERE context_uri IS NOT ?', (exclude_context,)
         with self._conn() as conn:
-            rows = conn.execute(
-                'SELECT artist_id, COUNT(*) as cnt FROM play_history GROUP BY artist_id'
-            ).fetchall()
+            rows = conn.execute(query + ' GROUP BY artist_id', params).fetchall()
         return {row['artist_id']: row['cnt'] for row in rows}
+
+    def delete_artist_plays(self, artist_ids: list[str]) -> int:
+        """Delete every recorded play by the given artists. Returns rows deleted."""
+        with self._conn() as conn:
+            before = conn.total_changes
+            conn.executemany('DELETE FROM play_history WHERE artist_id = ?',
+                             [(aid,) for aid in artist_ids])
+            return conn.total_changes - before
 
     def get_play_counts(self, artist_id: str) -> dict[str, int]:
         """Return {track_id: lifetime_play_count} for every track by a given artist."""

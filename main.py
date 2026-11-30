@@ -18,7 +18,7 @@ import sys
 import time
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Optional
 
 import requests
 import spotipy
@@ -39,11 +39,12 @@ from playlist_logic.weighting import (
     compute_artist_familiarity_scores,
     compute_artist_weights,
 )
-from playlist_logic.scoring import select_tracks_for_artist
+from playlist_logic.scoring import FAMILIAR_AT_N_PLAYS, select_tracks_for_artist
 from playlist_logic.discovery_weighting import (
     compute_artist_similarity_scores,
+    compute_tag_similarity_scores,
+    score_artist_enjoyment,
     select_discovery_artists,
-    compute_discovery_weights,
 )
 from sources.setlist import SetlistClient
 from sources.lastfm import LastFmClient
@@ -196,7 +197,7 @@ def cmd_setup() -> None:
 # `artist_top_scores`) so superseded versions are swept along with the live one.
 CACHE_CATEGORIES: dict[str, tuple[str, ...]] = {
     'setlist':      ('setlist:', 'setlist_history:'),
-    'lastfm':       ('lastfm:', 'lastfm_listeners:', 'lastfm_similar:'),
+    'lastfm':       ('lastfm:', 'lastfm_listeners:', 'lastfm_similar:', 'lastfm_tags:'),
     'ticketmaster': ('tm_openers:', 'tm_local_events:'),
     'resolution':   ('artist_resolve:',),
     'names':        ('artist_name:',),
@@ -415,7 +416,7 @@ def cmd_build(dry_run: bool = False, trigger: str = 'manual') -> None:
         list(artists),
         {aid: v.score for aid, v in top_scores.items()},
         play_counts,
-        normalize_against=list(play_counts),
+        play_ceiling=max(play_counts.values(), default=0),
     )
 
     # 6. Compute weights and allocate duration budgets
@@ -952,57 +953,60 @@ def cmd_discover(dry_run: bool = False, trigger: str = 'manual') -> None:
     # 9. Compute artist familiarity
     logger.info('Computing artist familiarity…')
     top_scores  = sp.get_artist_top_scores(cache)
-    play_counts = cache.get_artist_play_counts()
+    # Plays the discovery playlist served are exposure, not evidence of taste;
+    # counting them let each playlist vote its own artists into the next one.
+    play_counts = cache.get_artist_play_counts(
+        exclude_context=f'spotify:playlist:{config.discovery_playlist_id}'
+        if config.discovery_playlist_id else None
+    )
     # extract {id: score} for familiarity; {name_lower: score} for similarity taste profile
     top_score_values = {aid: v.score for aid, v in top_scores.items()}
-    familiarity = compute_artist_familiarity_scores(candidate_ids, top_score_values, play_counts)
-
-    # 10. Fetch Last.fm signals (optional — skipped if LASTFM_API_KEY not set)
-    raw_listeners: dict[str, int] = {}
-    similarity_by_id: dict[str, float] = {}
-    taste_profile = {v.name.lower(): v.score for v in top_scores.values()}
-    if config.lastfm_api_key:
-        lastfm_client = LastFmClient(config.lastfm_api_key, cache)
-
-        logger.info('Fetching Last.fm artist popularity…')
-        for artist_id, artist in artists.items():
-            count = lastfm_client.get_artist_listeners(artist.name)
-            if count is not None:
-                raw_listeners[artist_id] = count
-
-        logger.info('Fetching Last.fm artist similarity…')
-        candidate_names = [artists[aid].name for aid in candidate_ids]
-        sim_by_name = compute_artist_similarity_scores(
-            candidate_names, taste_profile, lastfm_client
-        )
-        # convert name-keyed → id-keyed for select_discovery_artists
-        similarity_by_id = {
-            aid: sim_by_name.get(artists[aid].name.lower(), 0.0)
-            for aid in candidate_ids
-        }
-
-    # 11. Score + select artists (floor + cap)
-    selected_ids, enjoyment_scores = select_discovery_artists(
-        candidate_ids=candidate_ids,
-        familiarity_scores=familiarity,
-        raw_listeners=raw_listeners,
-        max_artists=config.discovery_max_artists,
-        min_score=config.discovery_min_score,
-        similarity_scores=similarity_by_id if similarity_by_id else None,
+    familiarity = compute_artist_familiarity_scores(
+        candidate_ids, top_score_values, play_counts, play_ceiling=FAMILIAR_AT_N_PLAYS
     )
 
-    if not selected_ids:
-        print('No artists scored above the minimum threshold for your area.')
+    # 10. Last.fm taste signals and listener counts (skipped without LASTFM_API_KEY)
+    similarity: dict[str, Optional[float]] = {}
+    tag_similarity: dict[str, Optional[float]] = {}
+    listeners: dict[str, Optional[int]] = {}
+    if config.lastfm_api_key:
+        lastfm_client = LastFmClient(config.lastfm_api_key, cache)
+        taste_profile = {v.name.lower(): v.score for v in top_scores.values()}
+        candidate_names = [artists[aid].name for aid in candidate_ids]
+
+        logger.info('Fetching Last.fm similarity…')
+        sim_by_name = compute_artist_similarity_scores(candidate_names, taste_profile, lastfm_client)
+        logger.info('Fetching Last.fm tags…')
+        tags_by_name = compute_tag_similarity_scores(candidate_names, taste_profile, lastfm_client)
+        logger.info('Fetching Last.fm listener counts…')
+        for aid in candidate_ids:
+            name = artists[aid].name
+            similarity[aid] = sim_by_name.get(name.lower())
+            tag_similarity[aid] = tags_by_name.get(name.lower())
+            listeners[aid] = lastfm_client.get_artist_listeners(name)
+
+    # 11. Score, then select by enjoyment × proximity
+    enjoyment_scores = {
+        aid: score_artist_enjoyment(
+            familiarity.get(aid, 0.0), similarity.get(aid), tag_similarity.get(aid), listeners.get(aid)
+        )
+        for aid in candidate_ids
+    }
+    weights = select_discovery_artists(
+        artists, enjoyment_scores, today, config.discovery_max_artists
+    )
+
+    if not weights:
+        print('No nearby artists had any signal to score them by.')
         return
 
-    artists = {aid: artists[aid] for aid in selected_ids}
+    artists = {aid: artists[aid] for aid in weights}
 
     # Canonicalise only the survivors — one API call each, and the candidate
     # pool upstream can run to several hundred artists.
     _apply_canonical_names(artists, sp, cache)
 
-    # 12. Allocate duration budgets weighted by enjoyment × proximity
-    weights = compute_discovery_weights(artists, enjoyment_scores, today)
+    # 12. Allocate duration budgets by the same weights
     slots   = allocate_slots(
         weights,
         target_duration_ms=config.discovery_target_duration_minutes * 60_000,
@@ -1072,7 +1076,15 @@ def cmd_discover(dry_run: bool = False, trigger: str = 'manual') -> None:
             score     = enjoyment_scores[artist_id]
             chosen_min = sum(t.duration_ms for t in artist.selected_tracks) // 60_000
             venues    = ', '.join({c.venue for c in artist.concerts})
-            print(f'{artist.name}  (enjoyment={score:.2f}, {len(artist.selected_tracks)} tracks, ~{chosen_min}m, concert in {nearest}d @ {venues}):')
+            signals = '  '.join(
+                f'{label}={value:.2f}' if value is not None else f'{label}=—'
+                for label, value in (('fam', familiarity.get(artist_id)), ('sim', similarity.get(artist_id)),
+                                     ('tags', tag_similarity.get(artist_id)))
+            )
+            heard_by = listeners.get(artist_id)
+            heard_by = f'{heard_by:,} listeners' if heard_by is not None else 'listeners —'
+            print(f'{artist.name}  (enjoyment={score:.3f}: {signals}  {heard_by}; '
+                  f'{len(artist.selected_tracks)} tracks, ~{chosen_min}m, concert in {nearest}d @ {venues}):')
             sl_scores = artist.setlist_scores
             lf_scores = artist.lastfm_scores
             for t in artist.selected_tracks:

@@ -105,19 +105,23 @@ class TestNoveltyMultiplier:
 # ── compute_artist_familiarity_scores ─────────────────────────────────────────
 
 class TestComputeArtistFamiliarityScores:
-    def test_defaults_to_normalising_within_the_candidate_set(self):
-        # Discovery's mode: the most-played candidate anchors the scale, so a
-        # pool of barely-played unknowns still spreads across the range.
-        scores = compute_artist_familiarity_scores(['a1', 'a2'], {}, {'a1': 2, 'a2': 0})
+    def test_scale_does_not_depend_on_the_other_candidates(self):
+        # The most-played candidate used to anchor the scale, so one play
+        # scored 1.0 whenever everyone else had none.
+        alone = compute_artist_familiarity_scores(['a1', 'a2'], {}, {'a1': 2, 'a2': 0}, play_ceiling=30)
+        crowded = compute_artist_familiarity_scores(['a1', 'a2'], {}, {'a1': 2, 'a2': 25}, play_ceiling=30)
+        assert alone['a1'] == crowded['a1'] < 0.5
+
+    def test_plays_beyond_the_ceiling_cap_at_one(self):
+        scores = compute_artist_familiarity_scores(['a1'], {}, {'a1': 90}, play_ceiling=30)
         assert scores['a1'] == 1.0
-        assert scores['a2'] == 0.0
 
     def test_global_ceiling_keeps_a_lightly_played_artist_low(self):
         # Prep's mode: two lifetime plays is not "familiar" just because the
         # other artist on the bill has none.
         play_counts = {'a1': 2, 'a2': 0, 'heavy': 500}
         scores = compute_artist_familiarity_scores(
-            ['a1', 'a2'], {}, play_counts, normalize_against=list(play_counts)
+            ['a1', 'a2'], {}, play_counts, play_ceiling=500
         )
         assert scores['a1'] < 0.25
         assert scores['a2'] == 0.0
@@ -125,7 +129,7 @@ class TestComputeArtistFamiliarityScores:
     def test_global_ceiling_still_scores_the_most_played_artist_at_one(self):
         play_counts = {'a1': 500, 'other': 12}
         scores = compute_artist_familiarity_scores(
-            ['a1'], {}, play_counts, normalize_against=list(play_counts)
+            ['a1'], {}, play_counts, play_ceiling=max(play_counts.values())
         )
         assert abs(scores['a1'] - 1.0) < 1e-9
 
@@ -133,7 +137,7 @@ class TestComputeArtistFamiliarityScores:
         # Most of the discovery pool. A missing top-artist entry is "no
         # opinion", not a zero, so the play term is not diluted by it.
         play_counts = {'a1': 500, 'a2': 0}
-        scores = compute_artist_familiarity_scores(['a1', 'a2'], {}, play_counts)
+        scores = compute_artist_familiarity_scores(['a1', 'a2'], {}, play_counts, play_ceiling=500)
         assert abs(scores['a1'] - 1.0) < 1e-9
         assert scores['a2'] == 0.0
 
@@ -145,14 +149,14 @@ class TestComputeArtistFamiliarityScores:
             ['heavy', 'light'],
             {'heavy': 0.8, 'light': 0.8},
             play_counts,
-            normalize_against=list(play_counts),
+            play_ceiling=max(play_counts.values()),
         )
         assert scores['heavy'] > scores['light']
 
     def test_blend_matches_the_declared_weights(self):
         play_counts = {'a1': 24, 'ceiling': 499}
         scores = compute_artist_familiarity_scores(
-            ['a1'], {'a1': 0.9}, play_counts, normalize_against=list(play_counts)
+            ['a1'], {'a1': 0.9}, play_counts, play_ceiling=max(play_counts.values())
         )
         play_score = math.log(25) / math.log(500)
         expected = (TOP_SCORE_W * 0.9 + PLAY_LOG_W * play_score) / (TOP_SCORE_W + PLAY_LOG_W)
@@ -166,7 +170,7 @@ class TestComputeArtistFamiliarityScores:
     def test_a_top_ranked_artist_is_not_dragged_down_to_the_play_term(self):
         play_counts = {'a1': 0, 'ceiling': 500}
         scores = compute_artist_familiarity_scores(
-            ['a1'], {'a1': 1.0}, play_counts, normalize_against=list(play_counts)
+            ['a1'], {'a1': 1.0}, play_counts, play_ceiling=max(play_counts.values())
         )
         assert scores['a1'] >= TOP_SCORE_W
 
@@ -174,7 +178,7 @@ class TestComputeArtistFamiliarityScores:
         play_counts = {'a1': 500}
         for top in (0.0, 0.5, 1.0):
             scores = compute_artist_familiarity_scores(
-                ['a1'], {'a1': top}, play_counts, normalize_against=list(play_counts)
+                ['a1'], {'a1': top}, play_counts, play_ceiling=max(play_counts.values())
             )
             assert 0.0 <= scores['a1'] <= 1.0
 
