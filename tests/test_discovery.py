@@ -437,6 +437,17 @@ class TestConcertsFromEvent:
         concerts = _concerts_from_event(event)
         assert all(c.artist_name != '' for c in concerts)
 
+    def test_festival_listed_first_leaves_lineup_as_openers(self):
+        # Ticketmaster lists "Minnesota Country Club" ahead of its own lineup.
+        # Skipping it must not promote the next act to headliner.
+        event = _tm_event(['Minnesota Country Club', 'Megan Moroney', 'Dan + Shay'])
+        event['_embedded']['attractions'][0]['classifications'] = [
+            {'primary': True, 'type': {'name': 'Event Style'}, 'subType': {'name': 'Festival'}}
+        ]
+        concerts = _concerts_from_event(event)
+        assert [c.artist_name for c in concerts] == ['Megan Moroney', 'Dan + Shay']
+        assert all(c.is_opener for c in concerts)
+
 
 # ── TicketmasterClient.get_local_events ───────────────────────────────────────
 

@@ -12,7 +12,7 @@ import logging
 import re
 from collections import defaultdict
 from datetime import date, timedelta
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import requests
 
@@ -33,6 +33,21 @@ ATTRACTION_MATCH_SCORE = 10   # the headliner is billed on the event — decisiv
 EVENT_NAME_MATCH_SCORE = 7    # festival-style: the title names the bill, not an artist
 VENUE_MATCH_BONUS = 5
 MIN_MATCH_SCORE = 10
+
+# Attraction subTypes Ticketmaster gives to things billed alongside the acts —
+# a festival series, a party night, a charity — rather than to performers.
+# Across ~900 events near Madison, Chicago and Minneapolis (2026-11-29) every
+# attraction carrying one was a non-performer. Coarser labels can't be used:
+# `type` "Event Style" also covers Harry Styles, and "Undefined" is the most
+# common label on real artists.
+NON_PERFORMER_SUBTYPES = {'Festival', 'Party/Gala', 'Charity/Benefit', 'Competition'}
+
+
+class Lineup(NamedTuple):
+    openers: list[Concert]
+    # The event was matched by its name, not by billing the headliner: the
+    # calendar title names the event, and is not itself an act.
+    names_event: bool = False
 
 
 # ── Pure helpers ──────────────────────────────────────────────────────────────
@@ -58,6 +73,18 @@ def _names_overlap(a: str, b: str) -> bool:
     if not a or not b:
         return False   # an unnamed attraction matches nothing, not everything
     return a in b or b in a
+
+
+def _is_performer(attraction: dict) -> bool:
+    """False for attractions Ticketmaster classifies as an event rather than an act."""
+    classification = (attraction.get('classifications') or [{}])[0]
+    return classification.get('subType', {}).get('name') not in NON_PERFORMER_SUBTYPES
+
+
+def _bills_headliner(event: dict, headliner: str) -> bool:
+    """True when the headliner is among the event's attractions."""
+    attractions = event.get('_embedded', {}).get('attractions', [])
+    return any(_names_overlap(headliner, a.get('name', '')) for a in attractions)
 
 
 def _extract_spotify_id(url: str) -> str:
@@ -97,7 +124,9 @@ def _concert_from_dict(d: dict) -> Concert:
 def _concerts_from_event(event: dict) -> list[Concert]:
     """
     Convert a raw Ticketmaster event object into one Concert per attraction.
-    The first attraction is treated as the headliner (is_opener=False).
+    The first attraction is treated as the headliner (is_opener=False). A
+    non-performer is skipped but keeps its position, so a festival listed first
+    leaves its whole lineup as openers.
     An event with no usable date is dropped: `localDate` missing entirely gives
     None (a TypeError), a malformed one a ValueError, and neither can be placed
     on the calendar.
@@ -117,7 +146,7 @@ def _concerts_from_event(event: dict) -> list[Concert]:
     concerts: list[Concert] = []
     for i, attr in enumerate(attractions):
         name = attr.get('name', '').strip()
-        if not name:
+        if not name or not _is_performer(attr):
             continue
 
         spotify_id: str = ''
@@ -241,54 +270,62 @@ class TicketmasterClient:
         headliner: str,
         event_date: date,
         venue: str,
-    ) -> list[Concert]:
+    ) -> Lineup:
         """
-        Return Concert objects for supporting acts on the same bill as headliner.
+        Return the supporting acts on the same bill as headliner.
         Results are cached for LINEUP_TTL seconds.
-        Returns an empty list when no openers are found or the API is unavailable.
+        Returns an empty lineup when no openers are found or the API is unavailable.
         """
         cache_key = f'tm_openers:{headliner.lower().strip()}:{event_date}'
         cached = self.cache.get(cache_key)
+        if isinstance(cached, list):   # stored before names_event existed
+            cached = {'openers': cached, 'names_event': False}
         if cached is not None:
-            return [
-                Concert(
-                    event_name=item['event_name'],
-                    artist_name=item['name'],
-                    event_date=event_date,
-                    venue=venue,
-                    source='ticketmaster',
-                    tm_spotify_id=item.get('spotify_id') or '',
-                    is_opener=True,
-                )
-                for item in cached
-            ]
+            return Lineup(
+                openers=[
+                    Concert(
+                        event_name=item['event_name'],
+                        artist_name=item['name'],
+                        event_date=event_date,
+                        venue=venue,
+                        source='ticketmaster',
+                        tm_spotify_id=item.get('spotify_id') or '',
+                        is_opener=True,
+                    )
+                    for item in cached['openers']
+                ],
+                names_event=cached['names_event'],
+            )
 
-        openers = self._fetch_openers(headliner, event_date, venue)
-        if openers is not None:
-            self.cache.set(
-                cache_key,
-                [
+        lineup = self._fetch_openers(headliner, event_date, venue)
+        if lineup is None:
+            return Lineup(openers=[])
+        self.cache.set(
+            cache_key,
+            {
+                'openers': [
                     {
                         'event_name': c.event_name,
                         'name': c.artist_name,
                         'spotify_id': c.tm_spotify_id,
                     }
-                    for c in openers
+                    for c in lineup.openers
                 ],
-                LINEUP_TTL,
-            )
-            return openers
-        return []
+                'names_event': lineup.names_event,
+            },
+            LINEUP_TTL,
+        )
+        return lineup
 
     def _fetch_openers(
         self,
         headliner: str,
         event_date: date,
         venue: str,
-    ) -> Optional[list[Concert]]:
+    ) -> Optional[Lineup]:
         """
-        Hit the Ticketmaster API and return openers, or None on network error.
-        Returns [] when the API responds but no matching event is found.
+        Hit the Ticketmaster API and return the lineup, or None on network error.
+        Returns an empty lineup when the API responds but no matching event is found.
         """
         date_str = event_date.strftime('%Y-%m-%d')
         # The API filters on UTC start times, but event_date is the venue's
@@ -318,7 +355,7 @@ class TicketmasterClient:
         ]
         if not events:
             logger.debug(f'Ticketmaster: no events found for "{headliner}" on {date_str}')
-            return []
+            return Lineup(openers=[])
 
         event = self._best_event(events, headliner, venue)
         if not event:
@@ -326,9 +363,12 @@ class TicketmasterClient:
                 f'Ticketmaster: could not confidently match an event for '
                 f'"{headliner}" on {date_str} at "{venue}"'
             )
-            return []
+            return Lineup(openers=[])
 
-        return self._extract_openers(event, headliner, event_date, venue)
+        return Lineup(
+            openers=self._extract_openers(event, headliner, event_date, venue),
+            names_event=not _bills_headliner(event, headliner),
+        )
 
     def _best_event(
         self,
@@ -343,9 +383,7 @@ class TicketmasterClient:
         best, best_score = None, MIN_MATCH_SCORE - 1
 
         for ev in events:
-            attractions = ev.get('_embedded', {}).get('attractions', [])
-
-            if any(_names_overlap(headliner, a.get('name', '')) for a in attractions):
+            if _bills_headliner(ev, headliner):
                 score = ATTRACTION_MATCH_SCORE
             elif _names_overlap(headliner, ev.get('name', '')):
                 score = EVENT_NAME_MATCH_SCORE
@@ -372,7 +410,7 @@ class TicketmasterClient:
         """
         Build Concert objects for every attraction that is not the headliner.
         On a show matched by event name, no attraction is the headliner, so
-        the whole bill comes back as openers. 
+        the whole bill comes back as openers. Non-performer attractions are left out.
         """
         event_name = event.get('name', '')
         attractions = event.get('_embedded', {}).get('attractions', [])
@@ -380,7 +418,7 @@ class TicketmasterClient:
 
         for attr in attractions:
             name = attr.get('name', '').strip()
-            if not name or name.lower() == headliner.lower():
+            if not name or name.lower() == headliner.lower() or not _is_performer(attr):
                 continue
 
             spotify_id: str = ''
@@ -419,21 +457,26 @@ def enrich_with_openers(
     """
     For each calendar event, query Ticketmaster for the rest of the bill and
     append it to the list. Multi-artist titles are queried too, since a title
-    can name some acts and still miss others.
+    can name some acts and still miss others. When Ticketmaster matched the
+    event by name, the lineup replaces the calendar title it was looked up by:
+    "WI POP FEST 2027" names the festival, not an act on it.
     """
     groups: dict[tuple, list[Concert]] = defaultdict(list)
     for c in concerts:
         if c.source in CALENDAR_SOURCES:
             groups[(c.event_name, c.event_date)].append(c)
 
+    titles: set[int] = set()
     additional: list[Concert] = []
     for (_, event_date), group in groups.items():
         headliner = group[0]
-        openers = client.lookup_openers(
+        lineup = client.lookup_openers(
             headliner.artist_name, event_date, headliner.venue
         )
-        for opener in openers:
+        for opener in lineup.openers:
             opener.event_name = headliner.event_name  # same concert, not a separate event
-        additional.extend(openers)
+        if lineup.names_event and lineup.openers:
+            titles.add(id(headliner))
+        additional.extend(lineup.openers)
 
-    return concerts + additional
+    return [c for c in concerts if id(c) not in titles] + additional
