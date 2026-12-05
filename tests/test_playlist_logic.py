@@ -16,6 +16,7 @@ from playlist_logic.weighting import (
     HEADLINER_BONUS,
     MIN_ARTIST_BUDGET_MS,
     allocate_slots,
+    reallocate_unfillable,
     compute_artist_familiarity_scores,
     compute_artist_weights,
     concert_weight,
@@ -381,6 +382,72 @@ class TestAllocateSlotsMinBudget:
         # One artist, tiny target: dropping them would leave nothing at all.
         slots = allocate_slots({'only': 1.0}, target_duration_ms=10_000, min_budget_ms=MIN_ARTIST_BUDGET_MS)
         assert slots == {'only': 10_000}
+
+
+# ── reallocate_unfillable ─────────────────────────────────────────────────────
+
+class TestReallocateUnfillable:
+    def test_no_short_artist_leaves_slots_untouched(self):
+        weights = {'a': 1.0, 'b': 1.0}
+        slots = allocate_slots(weights, _TARGET_MS)
+        assert reallocate_unfillable(weights, slots, {'a': _TARGET_MS, 'b': _TARGET_MS}) == slots
+
+    def test_short_artist_is_fixed_at_its_discography(self):
+        # The Savanna Ruth case: three tracks, ~9.5m, against a much larger share.
+        weights = {'short': 1.0, 'b': 1.0}
+        slots = reallocate_unfillable(weights, allocate_slots(weights, _TARGET_MS), {'short': 570_000, 'b': _TARGET_MS})
+        assert slots['short'] == 570_000
+
+    def test_unspent_budget_keeps_the_total_at_target(self):
+        weights = {'short': 1.0, 'b': 1.0, 'c': 1.0}
+        slots = reallocate_unfillable(
+            weights, allocate_slots(weights, _TARGET_MS), {'short': 570_000, 'b': _TARGET_MS, 'c': _TARGET_MS}
+        )
+        assert sum(slots.values()) == _TARGET_MS
+
+    def test_unspent_budget_goes_out_by_weight(self):
+        weights = {'short': 1.0, 'heavy': 3.0, 'light': 1.0}
+        slots = reallocate_unfillable(
+            weights, allocate_slots(weights, _TARGET_MS), {'short': 0, 'heavy': _TARGET_MS, 'light': _TARGET_MS}
+        )
+        assert slots['heavy'] == pytest.approx(3 * slots['light'], abs=1)
+
+    def test_artist_with_no_tracks_gives_up_their_whole_budget(self):
+        weights = {'empty': 1.0, 'b': 1.0}
+        slots = reallocate_unfillable(weights, allocate_slots(weights, _TARGET_MS), {'empty': 0, 'b': _TARGET_MS})
+        assert slots == {'empty': 0, 'b': _TARGET_MS}
+
+    def test_redistribution_can_exhaust_another_artist(self):
+        # 'b' can fill its first share but not the larger one it is handed once
+        # 'short' is fixed, so a second pass passes the overflow on to 'c'.
+        weights = {'short': 1.0, 'b': 1.0, 'c': 1.0}
+        third = _TARGET_MS // 3
+        capacity = {'short': 0, 'b': third + 60_000, 'c': _TARGET_MS}
+        slots = reallocate_unfillable(weights, allocate_slots(weights, _TARGET_MS), capacity)
+        assert slots['b'] == third + 60_000
+        assert slots['c'] == _TARGET_MS - slots['b']
+
+    def test_every_artist_short_returns_their_discographies(self):
+        weights = {'a': 1.0, 'b': 1.0}
+        slots = reallocate_unfillable(weights, allocate_slots(weights, _TARGET_MS), {'a': 60_000, 'b': 90_000})
+        assert slots == {'a': 60_000, 'b': 90_000}
+
+    def test_artist_order_is_preserved(self):
+        # Same-night artists are listed in slot order, which is bill order.
+        weights = {'headliner': 2.0, 'opener': 1.0, 'short': 1.0}
+        slots = reallocate_unfillable(
+            weights, allocate_slots(weights, _TARGET_MS), {'headliner': _TARGET_MS, 'opener': _TARGET_MS, 'short': 0}
+        )
+        assert list(slots) == ['headliner', 'opener', 'short']
+
+    def test_no_budget_shrinks_except_for_short_artists(self):
+        # Discovery promises every selected artist a slot: re-allocation must
+        # only ever add to the artists who can use it.
+        weights = {'short': 2.0, 'tiny': 0.001, 'b': 1.0}
+        before = allocate_slots(weights, _TARGET_MS)
+        after = reallocate_unfillable(weights, before, {'short': 0, 'tiny': _TARGET_MS, 'b': _TARGET_MS})
+        assert after['tiny'] >= before['tiny'] > 0
+        assert after['b'] > before['b']
 
 
 # ── familiarity effects on allocation ─────────────────────────────────────────

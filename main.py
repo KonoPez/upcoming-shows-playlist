@@ -38,6 +38,7 @@ from playlist_logic.weighting import (
     allocate_slots,
     compute_artist_familiarity_scores,
     compute_artist_weights,
+    reallocate_unfillable,
 )
 from playlist_logic.scoring import FAMILIAR_AT_N_PLAYS, select_tracks_for_artist
 from playlist_logic.discovery_weighting import (
@@ -340,6 +341,58 @@ def _apply_canonical_names(artists: dict, sp: 'SpotifyClient', cache: 'Cache') -
             artist.name = name
 
 
+def _fetch_track_pools(
+    artists: dict,
+    slots: dict[str, int],
+    sp: 'SpotifyClient',
+    cache: 'Cache',
+    setlist_client: Optional[SetlistClient],
+    lastfm_client: Optional[LastFmClient],
+) -> dict[str, list[Track]]:
+    """
+    Fetch every slotted artist's deduplicated discography, storing their
+    setlist.fm and Last.fm scores on the artist. An artist with nothing on
+    Spotify gets an empty pool.
+    """
+    pools: dict[str, list[Track]] = {}
+    for artist_id in sorted(slots, key=lambda aid: -slots[aid]):
+        artist = artists[artist_id]
+        logger.info(f'  {artist.name}: fetching discography…')
+
+        tracks = sp.get_artist_tracks(artist_id, cache)
+        if not tracks:
+            logger.warning(f'  {artist.name}: no tracks found on Spotify')
+            pools[artist_id] = []
+            continue
+
+        artist.setlist_scores = (
+            setlist_client.get_setlist_scores(artist.name, pins.lookup_setlist_mbid(cache, artist_id))
+            if setlist_client else {}
+        )
+        artist.lastfm_scores = lastfm_client.get_popularity_scores(artist.name) if lastfm_client else {}
+        pools[artist_id] = deduplicate_tracks(tracks, artist.lastfm_scores)
+    return pools
+
+
+def _share_out_unfillable(
+    artists: dict,
+    weights: dict[str, float],
+    slots: dict[str, int],
+    pools: dict[str, list[Track]],
+) -> dict[str, int]:
+    """Give budget no discography can fill to the other artists, and log who gave it up."""
+    capacity = {aid: sum(t.duration_ms for t in pools[aid]) for aid in slots}
+    reallocated = reallocate_unfillable(weights, slots, capacity)
+    for artist_id in sorted(slots, key=lambda aid: artists[aid].name):
+        if reallocated[artist_id] < slots[artist_id]:
+            logger.info(
+                f'  {artists[artist_id].name}: discography fills '
+                f'{reallocated[artist_id] // 60_000}m of {slots[artist_id] // 60_000}m budget, '
+                f'rest shared out'
+            )
+    return reallocated
+
+
 # ── Core playlist build ───────────────────────────────────────────────────────
 
 def cmd_build(dry_run: bool = False, trigger: str = 'manual') -> None:
@@ -446,22 +499,16 @@ def cmd_build(dry_run: bool = False, trigger: str = 'manual') -> None:
     lastfm_client = LastFmClient(config.lastfm_api_key, cache) \
         if config.lastfm_api_key else None
 
+    pools = _fetch_track_pools(artists, slots, sp, cache, setlist_client, lastfm_client)
+    slots = _share_out_unfillable(artists, weights, slots, pools)
+
     for artist_id, duration_budget_ms in sorted(slots.items(), key=lambda x: -x[1]):
         artist = artists[artist_id]
-        logger.info(f'  {artist.name}: fetching discography…')
-
-        tracks = sp.get_artist_tracks(artist_id, cache)
+        tracks = pools[artist_id]
         if not tracks:
-            logger.warning(f'  {artist.name}: no tracks found on Spotify')
             continue
 
         play_counts = cache.get_play_counts(artist_id)
-        artist.setlist_scores = (
-            setlist_client.get_setlist_scores(artist.name, pins.lookup_setlist_mbid(cache, artist_id))
-            if setlist_client else {}
-        )
-        artist.lastfm_scores  = lastfm_client.get_popularity_scores(artist.name) if lastfm_client else {}
-        tracks = deduplicate_tracks(tracks, artist.lastfm_scores)
         artist.selected_tracks = select_tracks_for_artist(
             tracks=tracks,
             duration_budget_ms=duration_budget_ms,
@@ -1022,22 +1069,16 @@ def cmd_discover(dry_run: bool = False, trigger: str = 'manual') -> None:
     lastfm_track_client = LastFmClient(config.lastfm_api_key, cache) \
         if config.lastfm_api_key else None
 
+    pools = _fetch_track_pools(artists, slots, sp, cache, setlist_client, lastfm_track_client)
+    slots = _share_out_unfillable(artists, weights, slots, pools)
+
     for artist_id, duration_budget_ms in sorted(slots.items(), key=lambda x: -x[1]):
         artist = artists[artist_id]
-        logger.info(f'  {artist.name}: fetching discography…')
-
-        tracks = sp.get_artist_tracks(artist_id, cache)
+        tracks = pools[artist_id]
         if not tracks:
-            logger.warning(f'  {artist.name}: no tracks found on Spotify')
             continue
 
         play_counts_artist = cache.get_play_counts(artist_id)
-        artist.setlist_scores = (
-            setlist_client.get_setlist_scores(artist.name, pins.lookup_setlist_mbid(cache, artist_id))
-            if setlist_client else {}
-        )
-        artist.lastfm_scores  = lastfm_track_client.get_popularity_scores(artist.name) if lastfm_track_client else {}
-        tracks = deduplicate_tracks(tracks, artist.lastfm_scores)
         artist.selected_tracks = select_tracks_for_artist(
             tracks=tracks,
             duration_budget_ms=duration_budget_ms,

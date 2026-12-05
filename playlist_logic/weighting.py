@@ -234,3 +234,35 @@ def allocate_slots(
         logger.debug(f'  {aid}: {budget // 60_000}m budget (weight={weights.get(aid, 0):.3f})')
 
     return slots
+
+
+def reallocate_unfillable(
+    weights: dict[str, float],
+    slots: dict[str, int],
+    capacity_ms: dict[str, int],
+) -> dict[str, int]:
+    """
+    Hand budget an artist's discography cannot fill to the other artists.
+
+    While any artist's budget exceeds their `capacity_ms` (total discography
+    length), they are capped at that capacity and the rest of the total is
+    re-split over everyone not yet capped, in proportion to their weights.
+    Budgets only ever grow for artists who are not capped, so every slot
+    `allocate_slots` handed out survives. The total is preserved unless every
+    artist is capped, when there is nothing left to give the remainder to.
+    """
+    target_ms = sum(slots.values())
+    capped: dict[str, int] = {}
+
+    while True:
+        short = {
+            aid: capacity_ms[aid] for aid, budget in slots.items()
+            if aid not in capped and capacity_ms[aid] < budget
+        }
+        if not short:
+            return slots
+
+        capped.update(short)
+        open_weights = {aid: weights[aid] for aid in slots if aid not in capped}
+        split = _proportional_split(open_weights, target_ms - sum(capped.values()))
+        slots = {aid: capped.get(aid, split.get(aid)) for aid in slots}
